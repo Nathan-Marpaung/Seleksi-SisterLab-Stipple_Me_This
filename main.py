@@ -22,6 +22,7 @@ from stippling.lbg import run_lbg
 from stippling.render import save_stipple
 from stippling.animate import save_animation
 from stippling.benchmark import run_benchmark, format_table
+from stippling.advice import coverage_warning, benchmark_warning
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -119,6 +120,10 @@ def do_run(args) -> None:
     h, w = density.shape
     record_history = bool(args.animate)
 
+    warning = coverage_warning(density, args.points, args.dot_radius, args.algorithm)
+    if warning:
+        print(f"Warning: {warning}\n")
+
     t0 = time.perf_counter()
     pts, radii, iters, converged, history = _execute(
         args, density, args.backend, record_history=record_history, verbose=True)
@@ -143,9 +148,23 @@ def do_benchmark(args) -> None:
     h, w = density.shape
     points = init_points(density, args.points, seed=args.seed)
 
+    warning = coverage_warning(density, args.points, args.dot_radius, args.algorithm)
+    if warning:
+        print(f"Warning: {warning}\n")
+
+    est = benchmark_warning(density, args.points, args.iterations,
+                             args.benchmark_backends, args.repeats)
+    if est:
+        print(f"Note: {est}\n")
+
+    def bench_progress(phase, backend, rep, total):
+        label = "warm-up" if phase == "warmup" else f"round {rep}/{max(1, total)}"
+        print(f"  [{label}] {backend} ...", flush=True)
+
     results = run_benchmark(density, points, args.iterations, backends=args.benchmark_backends,
                              repeats=args.repeats, algorithm=args.algorithm,
-                             lbg_kwargs=lbg_kwargs_from(args) if args.algorithm == "lbg" else None)
+                             lbg_kwargs=lbg_kwargs_from(args) if args.algorithm == "lbg" else None,
+                             progress_cb=bench_progress)
     print()
     print(f"Algorithm: {args.algorithm}")
     print(format_table(results, args.points, h, w))

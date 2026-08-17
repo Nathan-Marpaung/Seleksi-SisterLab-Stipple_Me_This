@@ -25,6 +25,8 @@ from typing import Callable, List, Optional, Tuple
 import numpy as np
 
 from .lloyd import BACKEND_NAMES, cell_stats
+from .ops import (any_true, argmax_value, calibration_weight, count_true,
+                   max_displacement)
 
 
 @dataclass
@@ -60,16 +62,10 @@ def diameter_for_target(density: np.ndarray, target_points: int,
     which inverts to a closed form for s. For fixed-size dots (rmin = rmax = 1)
     this collapses to the simpler s = 2 * sqrt(total_mass / (pi * N)).
     """
-    rho = density.ravel()
-    rho = rho[rho > 0.0]
-    if rho.size == 0:
+    rho = np.ascontiguousarray(density.ravel(), dtype=np.float64)
+    weighted = calibration_weight(rho, adaptive_point_size, size_min_ratio, size_max_ratio)
+    if weighted <= 0.0:
         return 1.0
-
-    if adaptive_point_size:
-        scale = size_min_ratio + (size_max_ratio - size_min_ratio) * rho
-        weighted = float(np.sum(rho / (scale * scale)))
-    else:
-        weighted = float(rho.sum())
 
     s_squared = 4.0 * weighted / (math.pi * max(1, target_points))
     return math.sqrt(max(s_squared, 1e-12))
@@ -166,21 +162,21 @@ def run_lbg(
 
         # Hard cap: if we're already way past the requested budget, stop splitting
         # so a runaway threshold can't explode memory.
-        if max_points is not None and n + int(split_mask.sum()) > max_points:
+        if max_points is not None and n + count_true(split_mask) > max_points:
             split_mask = np.zeros_like(split_mask)
 
         keep_mask = ~split_mask & ~remove_mask
 
         # Never annihilate the whole point set.
-        if not keep_mask.any() and not split_mask.any():
-            keep_mask[int(np.argmax(m))] = True
+        if not any_true(keep_mask) and not any_true(split_mask):
+            keep_mask[argmax_value(m)] = True
             remove_mask = ~keep_mask
 
         new_x = [cx[keep_mask]]
         new_y = [cy[keep_mask]]
         new_r = [diam[keep_mask] / 2.0]
 
-        n_split = int(split_mask.sum())
+        n_split = count_true(split_mask)
         if n_split:
             s = split_mask
             ms = m[s]
@@ -203,17 +199,15 @@ def run_lbg(
             new_r.extend([child_r, child_r])
 
         # Max centroid movement among surviving (non-split) points -> the epsilon test.
-        if keep_mask.any():
-            moved = np.sqrt((cx[keep_mask] - px[keep_mask]) ** 2 + (cy[keep_mask] - py[keep_mask]) ** 2)
-            max_disp = float(moved.max())
-        else:
-            max_disp = float("inf")
+        max_disp = max_displacement(cx, cy, px, py, keep_mask)
+        if max_disp < 0.0:
+            max_disp = float("inf")  # every point split, so nothing to measure
 
         px = np.clip(np.concatenate(new_x), 0, w - 1)
         py = np.clip(np.concatenate(new_y), 0, h - 1)
         radii = np.concatenate(new_r)
 
-        n_removed = int(remove_mask.sum())
+        n_removed = count_true(remove_mask)
         log.append({
             "iteration": it, "points_before": n, "split": n_split,
             "removed": n_removed, "points_after": int(px.shape[0]),

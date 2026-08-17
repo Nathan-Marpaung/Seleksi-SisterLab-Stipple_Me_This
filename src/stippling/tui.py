@@ -10,6 +10,7 @@ from .lbg import run_lbg
 from .render import save_stipple
 from .animate import save_animation
 from .benchmark import run_benchmark
+from .advice import coverage_warning, benchmark_warning
 
 console = Console()
 
@@ -39,6 +40,12 @@ def run_tui() -> None:
     h, w = density.shape
     console.print(f"Image size after resize: {w}x{h}")
 
+    warning = coverage_warning(density, n_points, 1.3, algorithm)
+    if warning:
+        console.print(f"[yellow]Warning: {warning}[/yellow]")
+        if not Confirm.ask("Continue anyway?", default=False):
+            return
+
     lbg_kwargs = dict(target_points=n_points, adaptive_point_size=adaptive)
 
     if do_bench:
@@ -46,11 +53,40 @@ def run_tui() -> None:
             "Backends to benchmark (space-separated)",
             default="serial scalar_cpp simd cpu gpu",
         ).split()
+        bad = [b for b in backends if b not in BACKENDS]
+        if bad:
+            console.print(f"[red]Unknown backend(s): {', '.join(bad)}[/red]")
+            return
+
+        repeats = IntPrompt.ask("Repeats per backend (best time is kept)", default=3)
+
+        est = benchmark_warning(density, n_points, max_iter, backends, repeats)
+        if est:
+            console.print(f"[yellow]Note: {est}[/yellow]")
+            if not Confirm.ask("Continue?", default=True):
+                return
+
         points = init_points(density, n_points)
-        with console.status("Benchmarking (includes warm-up JIT/kernel compile)..."):
+
+        total_steps = len(backends) * (1 + max(1, repeats))
+        with Progress(
+            TextColumn("[progress.description]{task.description}"),
+            BarColumn(),
+            TextColumn("{task.completed}/{task.total}"),
+            TimeElapsedColumn(),
+            console=console,
+        ) as progress:
+            task = progress.add_task("Benchmarking", total=total_steps)
+
+            def bench_cb(phase, backend, rep, total):
+                label = "warm-up" if phase == "warmup" else f"round {rep}/{max(1, total)}"
+                progress.update(task, description=f"Benchmarking [bold]{backend}[/bold] ({label})")
+                progress.advance(task)
+
             results = run_benchmark(density, points, max_iter, backends=backends,
-                                     algorithm=algorithm,
-                                     lbg_kwargs=lbg_kwargs if algorithm == "lbg" else None)
+                                     repeats=repeats, algorithm=algorithm,
+                                     lbg_kwargs=lbg_kwargs if algorithm == "lbg" else None,
+                                     progress_cb=bench_cb)
 
         table = Table(title=f"Benchmark Results ({algorithm})")
         table.add_column("Backend")

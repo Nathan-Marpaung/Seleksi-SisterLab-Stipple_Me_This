@@ -38,8 +38,41 @@ Ketentuannya: library pihak ketiga hanya boleh untuk image I/O, seluruh proses k
 | Reduksi statistik per sel | `reduce.py`, kernel CUDA di `assign_gpu.py` | Menggantikan `np.bincount` |
 | Keputusan split, merge, histeresis | `lbg.py` | Inti WLBG |
 | Rasterisasi titik dengan anti-aliasing | `raster.py` | Menggantikan `ImageDraw.ellipse` |
+| Fold array (jumlah, maksimum, argmax, pencacahan) | `ops.py` | Menggantikan `.sum()`, `.max()`, `np.argmax` |
 
-numpy tetap dipakai, tapi perannya dibatasi sebagai **wadah array dan aritmetika elemen per elemen** (penjumlahan, perkalian, `sqrt`, `clip`, penggabungan array). Setiap kali sebuah langkah berupa algoritma sungguhan, yaitu reduksi berdasarkan kunci, pengurutan, pencarian, resampling, atau rasterisasi, langkah itu ditulis tangan di modul-modul di atas. Numba dan CuPy dipakai sebagai kompiler dan runtime untuk kernel buatan sendiri, bukan sebagai penyedia algoritma jadi.
+numpy tetap dipakai, tapi perannya dibatasi jadi **wadah array, penentuan tipe, dan aritmetika elemen per elemen** (penjumlahan, perkalian, `sqrt`, `clip`, penggabungan array). Setiap kali sebuah langkah berupa algoritma sungguhan, yaitu reduksi berdasarkan kunci, pengurutan, pencarian, resampling, rasterisasi, atau bahkan sekadar melipat array jadi satu angka, langkah itu ditulis tangan di modul-modul di atas. Numba dan CuPy dipakai sebagai kompiler dan runtime untuk kernel buatan sendiri, bukan sebagai penyedia algoritma jadi.
+
+Satu-satunya pemanggilan `max()` yang tersisa di kode adalah builtin Python pada **dua skalar**, misalnya `max(1, target_points)` dan `max(w, h)`. Itu setara dengan `if a > b`, bukan reduksi array.
+
+### Cara memverifikasi klaim ini
+
+Audit AST ini memindai seluruh modul komputasi dan melaporkan setiap pemanggilan algoritma library maupun fold array yang tersisa. Hasilnya nol untuk keduanya:
+
+```bash
+python - <<'EOF'
+import ast, os
+# Algoritma library yang tidak boleh dipakai, plus fold array.
+FORBIDDEN = {'bincount','cumsum','searchsorted','sort','argsort','histogram',
+             'convolve','fft','dot','matmul','einsum','interp','unique','random',
+             'default_rng','mean','std','median','linalg','resize','convert','ellipse'}
+FOLDS = {'sum','max','min','argmax','argmin','any','all','count_nonzero'}
+
+hits = []
+for fn in sorted(os.listdir('src/stippling')):
+    if not fn.endswith('.py'):
+        continue
+    tree = ast.parse(open(f'src/stippling/{fn}', encoding='utf-8').read())
+    for node in ast.walk(tree):
+        # Hanya pemanggilan bergaya `np.foo(...)` atau `array.foo()` yang dihitung.
+        # `max(a, b)` builtin pada dua skalar bukan reduksi array, jadi dilewati.
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            name = node.func.attr
+            if name in FORBIDDEN or name in FOLDS:
+                hits.append(f'{fn}:{node.lineno} {name}()')
+
+print('\n'.join(hits) if hits else 'bersih: tidak ada algoritma library maupun fold array')
+EOF
+```
 
 ## Contoh hasil
 
@@ -117,9 +150,9 @@ Akurasi kalibrasi ini diukur langsung:
 
 | Target | Ukuran tetap | Ukuran adaptif |
 |---:|---:|---:|
-| 1500 | 1567 (+4.5%) | 1731 (+15.4%) |
-| 4500 | 4645 (+3.2%) | 4938 (+9.7%) |
-| 9000 | 9168 (+1.9%) | 9558 (+6.2%) |
+| 1500 | 1576 (+5.1%) | 1750 (+16.7%) |
+| 4500 | 4606 (+2.4%) | 4881 (+8.5%) |
+| 9000 | 9113 (+1.3%) | 9592 (+6.6%) |
 
 ### Kenapa nearest-neighbor brute force
 
@@ -281,6 +314,12 @@ Penggantinya di `raster.py` menghitung anti-aliasing secara analitik. Untuk tiap
 
 **Resampling gambar: sengaja memilih rata-rata area, bukan meniru Lanczos.** Versi lama memakai `Image.resize` dengan filter Lanczos. Ketika menulis penggantinya, pilihan filter jadi keputusan sadar, dan Lanczos ternyata bukan pilihan yang tepat di sini. Lanczos punya lobe negatif sehingga bisa *overshoot*, dan pada peta densitas overshoot itu muncul sebagai pita terang atau gelap palsu di sekitar tepi yang kontras. Pita palsu itu kemudian benar-benar menarik atau mengusir titik, jadi artefaknya ikut tercetak di hasil akhir. Rata-rata area tidak bisa overshoot sama sekali dan memperhitungkan semua piksel sumber, yang justru sifat yang dibutuhkan saat memperkecil gambar. Diverifikasi: rata-rata gambar terjaga persis (selisih 0.00e+00) dan gambar konstan tetap konstan sampai `1.7e-16`.
 
+**Fold array adalah sisa terakhir, dan menuliskannya sendiri justru memperbaiki akurasi.** Setelah lima langkah besar dipindahkan, yang tersisa memanggil library hanyalah operasi melipat array jadi satu angka: `.sum()`, `.max()`, `np.argmax`, dan pencacahan elemen bernilai benar. Ini sebenarnya area abu-abu, karena bisa dibilang aritmetika biasa dan bukan algoritma. Tetapi karena ketentuannya menyebut seluruh proses komputasi, semuanya dituliskan sendiri di `ops.py`.
+
+Yang tidak saya duga, penjumlahannya jadi lebih baik. Menjumlahkan array panjang secara naif membuat akumulator tumbuh jauh lebih besar daripada tiap suku baru, sehingga bit-bit rendahnya terus dibuang dan galatnya menumpuk seiring panjang array. Versi buatan sendiri memakai penjumlahan terkompensasi Kahan-Babuska-Neumaier yang menyimpan sisa pembulatan itu di variabel kedua lalu mengembalikannya di akhir. Pada uji pembatalan katastrofik dengan array `[1e16, 1, -1e16, 1]` sebanyak 25000 kali, jawaban benarnya 50000 dan versi ini memberi tepat 50000, sedangkan `np.sum` memberi 65536. Untuk data normal keduanya sama saja (galat relatif `5e-16`), tapi penjumlahan inilah yang dipakai menghitung diameter titik dari seluruh piksel gambar, jadi ketahanannya memang berguna. Urutannya juga tetap dari kiri ke kanan sehingga deterministik, berbeda dari penjumlahan berpasangan numpy yang pengelompokannya adalah detail implementasi.
+
+Mengganti penjumlahan ini sedikit menggeser kalibrasi jumlah titik, karena urutan penjumlahannya memang berbeda. Tabel kalibrasi di atas sudah memakai angka yang baru.
+
 **Verifikasi tiap komponen terhadap acuan yang digantikannya.** Karena semuanya ditulis ulang, tiap bagian diuji terhadap perilaku library yang dulu dipakai: konversi grayscale sama persis dengan mode `L` Pillow (selisih maksimum 0.0000), ketujuh akumulator reduksi cocok dengan `bincount` sampai batas presisi mesin (kesalahan relatif sekitar `1e-15`, murni dari urutan penjumlahan), dan PRNG-nya diuji keseragaman dengan chi-square (nilai 8.32 untuk 10 bin, jauh di bawah ambang kritis 21.67), rata-rata 0.49911, simpangan baku 0.28872, reproducible dari seed yang sama, serta sampling berbobotnya menempatkan 100 persen sampel di daerah yang berdensitas.
 
 ### Benchmark yang menipu: bias urutan dan beban latar
@@ -299,6 +338,20 @@ Ada dua penyebab yang menumpuk:
 Perbaikannya dua-duanya: pengukuran dilakukan **bergantian antar backend** dalam beberapa ronde lalu diambil yang terbaik, sehingga penurunan clock tersebar merata alih-alih menumpuk di backend yang giliran belakangan; dan sampelnya diperpendek (iterasi lebih sedikit, ulangan lebih banyak) supaya min-of-N punya peluang menangkap ronde yang bersih. Setelah itu `scalar_cpp` kembali ke 1.00x dan SIMD kembali ke 2.04x sampai 2.28x, cocok dengan pengukuran kernel terisolasi.
 
 Pelajaran yang saya bawa dari sini: sediakan satu besaran di dalam benchmark yang **sudah diketahui jawabannya**. Tanpa `scalar_cpp` yang seharusnya bernilai 1.00x, saya kemungkinan besar akan menerima angka 1.41x itu apa adanya dan menuliskannya di laporan sebagai regresi yang sebenarnya tidak pernah ada.
+
+### Dua kelemahan yang muncul saat dipakai orang lain
+
+Program ini sempat dijalankan dengan 100000 titik pada gambar 600x337, 50 iterasi, membandingkan kelima backend sekaligus. Setelah lebih dari 10 menit tampilannya masih berupa spinner tanpa keterangan apa pun, sehingga wajar kalau dikira menggantung. Ternyata tidak menggantung, tapi dua kelemahan asli program langsung ketahuan.
+
+**Beban kerjanya memang sebesar itu, dan program tidak pernah bilang.** Langkah penugasan berbiaya `O(W*H*N)`, jadi permintaan tadi berarti 202200 kali 100000 sama dengan sekitar 2.0 x 10^10 perhitungan jarak untuk **satu** iterasi. Diukur langsung: `serial` butuh 15.6 detik per iterasi, dan karena benchmark menjalankan kelima backend masing-masing 50 iterasi ditambah pemanasan, totalnya sekitar 38 menit. Angka itu benar, bukan gejala kerusakan. Masalahnya program membiarkan orang menunggu tanpa memberi tahu apa yang sedang dikerjakan atau berapa lama lagi.
+
+Perbaikannya dua. Pertama, ada estimasi waktu yang dihitung di muka dari throughput terukur tiap backend, ditampilkan sebelum benchmark dimulai, lengkap dengan saran membuang backend satu thread kalau estimasinya panjang. Kedua, benchmark sekarang melaporkan kemajuannya: di CLI setiap tahap dicetak, di TUI ada progress bar yang menyebut backend dan ronde yang sedang berjalan. Spinner tanpa informasi itu sepenuhnya salah rancangan saya.
+
+**Parameternya sendiri sebenarnya mustahil, dan itu jauh lebih penting daripada lamanya.** Dengan 100000 titik berjari-jari 1.3 piksel, total luas tinta adalah 100000 dikali pi dikali 1.3 kuadrat sama dengan sekitar 531000 piksel persegi, sedangkan kanvasnya hanya 202200 piksel persegi. Tintanya kelebihan 2.6 kali lipat, jadi hasilnya dijamin berupa blok hitam pekat, bukan stippling. Ukuran lain yang sama gawatnya: 202200 dibagi 100000 hanya menyisakan 2.02 piksel per sel Voronoi, padahal sel sekecil itu tidak sanggup membawa informasi densitas apa pun.
+
+Artinya, seandainya benchmark 38 menit itu dibiarkan selesai, hasil akhirnya tetap gambar yang tidak berguna. Menunggu selama itu untuk hasil yang sudah bisa dipastikan gagal sejak awal adalah kegagalan program dalam memberi tahu, bukan kesalahan pemakainya. Sekarang ada pemeriksaan di `advice.py` yang menghitung rasio liputan tinta dan jumlah piksel per sel sebelum apa pun dijalankan, lalu memperingatkan sambil menyebutkan angka yang masuk akal (untuk kasus di atas sekitar 13000 titik). Di TUI peringatan itu meminta konfirmasi lebih dulu, jadi tidak ada lagi yang menunggu setengah jam untuk gambar yang pasti gagal.
+
+Pelajarannya: pengecekan yang murah harus diletakkan sebelum pekerjaan yang mahal. Perhitungan liputan tinta itu hanya beberapa operasi aritmetika, tetapi menyelamatkan setengah jam waktu tunggu, dan saya baru menambahkannya setelah ada orang lain yang terjebak.
 
 ### Migrasi dari Weighted Voronoi ke Weighted Linde-Buzo-Gray
 
@@ -375,6 +428,8 @@ src/stippling/
   simd/build.py                mengompilasi avx2_assign.cpp jadi DLL saat dibutuhkan
   reduce.py                    reduksi statistik per sel dari nol (serial dan paralel,
                                berpotongan tetap supaya deterministik)
+  ops.py                       fold array dari nol (jumlah terkompensasi, maksimum,
+                               argmax, pencacahan)
   rng.py                       PRNG SplitMix64 dan sampling berbobot dari nol
   resample.py                  konversi grayscale dan penskalaan rata-rata area dari nol
   raster.py                    rasterisasi titik ber-anti-aliasing dari nol

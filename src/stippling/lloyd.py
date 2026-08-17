@@ -12,6 +12,8 @@ from typing import Callable, List, Optional
 
 import numpy as np
 
+from .ops import max_displacement
+
 Assigner = Callable[[np.ndarray, np.ndarray, int, int], np.ndarray]
 
 # Backends are imported lazily: `gpu` pulls in cupy and `simd`/`scalar_cpp`
@@ -143,6 +145,10 @@ def run_lloyd(
     px = points[:, 0].copy().astype(np.float64)
     py = points[:, 1].copy().astype(np.float64)
     n_points = px.shape[0]
+    # Lloyd keeps every point every iteration, so the displacement fold looks
+    # at all of them (WLBG passes a real mask, since split points have no
+    # previous position to compare against).
+    all_points = np.ones(n_points, dtype=np.bool_)
 
     history: List[np.ndarray] = []
     if record_history:
@@ -154,8 +160,7 @@ def run_lloyd(
         _area, mass, sx, sy, _sxx, _syy, _sxy = cell_stats(backend, px, py, density, h, w)
         new_px, new_py = _centroids(mass, sx, sy, px, py)
 
-        disp = np.sqrt((new_px - px) ** 2 + (new_py - py) ** 2)
-        max_disp = float(disp.max()) if n_points > 0 else 0.0
+        max_disp = max_displacement(new_px, new_py, px, py, all_points)
 
         px, py = new_px, new_py
 
